@@ -1,0 +1,13 @@
+services:
+  tile-scene-editor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ortho-tile-scene-editor:1.0.0
+    container_name: ortho-tile-scene-editor
+    ports:
+      # 宿主机 8080 -> 容器内 nginx 80；浏览器访问 http://localhost:8080
+      - "8080:80"
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
