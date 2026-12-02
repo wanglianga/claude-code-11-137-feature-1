@@ -13,13 +13,13 @@ import { computeMask } from '../src/core/masks';
 import { SceneModel } from '../src/core/model';
 import { planRect } from '../src/core/ops';
 
-test('全部核心自检场景通过（负坐标/掩码/跨层/批量/撤销/脏块/映射/序列化/存储/演示工程）', async () => {
+test('全部核心自检场景通过（负坐标/掩码/跨层/批量/撤销/脏块/映射/序列化/存储/演示工程/装饰花墙）', async () => {
   const results = await runCoreSelfTests();
   for (const r of results) {
     console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.id}  — ${r.detail}`);
     assert.ok(r.ok, `自检场景 ${r.id} 失败: ${r.detail}`);
   }
-  assert.equal(results.length, 12);
+  assert.equal(results.length, 19);
 });
 
 test('zoomAt 以光标为锚点且负坐标落格正确', () => {

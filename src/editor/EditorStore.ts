@@ -2,13 +2,14 @@
 // React 组件通过 useSyncExternalStore 订阅 version；Canvas 的 rAF 直接读可变字段，
 // 不经过 React 渲染，保证平移缩放与绘制的流畅。
 
-import { SceneModel, uid } from '../core/model';
-import { HistoryStack, StrokeTransaction } from '../core/history';
+import { SceneModel, uid, layerKind } from '../core/model';
+import { HistoryStack, StrokeTransaction, type PoolSnapshot } from '../core/history';
 import { ChunkRenderer } from '../render/ChunkRenderer';
 import type { AtlasSource } from '../render/tileDraw';
 import {
   createEmptyStats,
   type CellRef,
+  type DecorationTileDef,
   type ProjectData,
   type RenderStats,
   type ToolId,
@@ -22,20 +23,76 @@ import {
 import { planStrokeSegment, planRect, type GridPoint } from '../core/ops';
 import { computeMask, atlasIndexFor } from '../core/masks';
 import {
+  buildStripCandidates,
+  buildStripRegion,
+  buildTwoByTwoCandidates,
   createDefaultAtlas,
   createDemoProject,
+  defaultDecorationCandidates,
   loadImageFromDataUrl,
   type DefaultAtlasBundle,
 } from '../atlas/defaultAtlas';
+import {
+  decorationSignature,
+  solveDecoration,
+  verifyDecorationAssignment,
+  type DecorationBoundary,
+  type DecorationConstraintInput,
+  type DecorationSolveResult,
+  type DecorationVerifyResult,
+} from '../core/decorations';
 import {
   AUTOSAVE_ID,
   createDefaultStorage,
   type ProjectRecord,
   type ProjectStorage,
 } from '../core/storage';
-import { serializeProject, parseProjectFile, downloadTextFile } from '../core/serialize';
+import { serializeProject, parseProjectFile, downloadTextFile, collectDecorationRegistry } from '../core/serialize';
 
-export type ModalKind = null | 'projects' | 'export' | 'selftest' | 'help';
+export type ModalKind = null | 'projects' | 'export' | 'selftest' | 'help' | 'decoration';
+
+/**
+ * 装饰花墙工作区状态（仅用于预览/校验，不写入正式层，直到“一次应用”且独立检查通过）。
+ * 所有输入按值保存；任何改动后 draft 失效（见 invalidateDecorationPreview）。
+ */
+export interface DecorationWorkspace {
+  /** 容器名（通常是一张装饰层；尚未存在则只在 apply 时创建）。 */
+  layerId: string | null;
+  candidates: DecorationTileDef[];
+  region: { x: number; y: number; w: number; h: number };
+  boundary: DecorationBoundary;
+  /** cellKey -> candidateId。 */
+  locks: Record<string, string>;
+  budget: number;
+  /** 最近一次求解+逐边校验的结果（未求解为 null）。 */
+  draft: DecorationDraft | null;
+  /** 当前编辑输入对应的签名；与 draft.signature 不同则说明旧预览失效。 */
+  signature: string;
+}
+
+export interface DecorationDraft {
+  signature: string;
+  solve: DecorationSolveResult;
+  verify: DecorationVerifyResult | null;
+  /** 只有 solved 且 verify.ok 才能一键应用。 */
+  applicable: boolean;
+  /** known：正常结果；stale：输入已变、旧预览作废。 */
+  state: 'known' | 'stale';
+  message: string;
+}
+
+export function createDefaultDecorationWorkspace(): DecorationWorkspace {
+  return {
+    layerId: null,
+    candidates: defaultDecorationCandidates(),
+    region: { x: 0, y: 0, w: 3, h: 6 },
+    boundary: { top: null, right: null, bottom: null, left: null },
+    locks: {},
+    budget: 20000,
+    draft: null,
+    signature: '',
+  };
+}
 
 export interface Toast {
   id: number;
@@ -105,6 +162,8 @@ export class EditorStore {
   projectList: ProjectMeta[] = [];
   autosaveMeta: ProjectMeta | null = null;
   toast: Toast | null = null;
+  /** 装饰花墙工作区（固定贴片装饰层 / 边色约束 / 预览与校验）。 */
+  decoration: DecorationWorkspace = createDefaultDecorationWorkspace();
 
   ready = false;
   initError: string | null = null;
@@ -152,6 +211,33 @@ export class EditorStore {
     this.modal = m;
     this.emit();
     if (m === 'projects') void this.refreshProjectList();
+    if (m === 'decoration') this.openDecorationWorkspace();
+  }
+
+  // ---- 图层种类 ----
+
+  /** 由各装饰层汇聚工程级“装饰候选库”（重开/撤销后恢复边色来源的集中记录）。 */
+  syncDecorationRegistry(): void {
+    if (!this.model) return;
+    this.model.data.decorations = collectDecorationRegistry(this.model.data.layers);
+  }
+
+  layerKindOf(layerId: string): 'terrain' | 'decoration' | null {
+    const l = this.model?.getLayer(layerId);
+    return l ? layerKind(l) : null;
+  }
+
+  isTerrainLayer(layerId: string): boolean {
+    return this.layerKindOf(layerId) === 'terrain';
+  }
+
+  /** 新建固定贴片装饰层（携带默认演示候选），并设为活动层。 */
+  addDecorationLayer(): void {
+    const l = this.model.addDecorationLayer('装饰花墙', defaultDecorationCandidates());
+    this.activeLayerId = l.id;
+    this.emit();
+    this.scheduleAutosave();
+    this.showToast('已新增固定贴片装饰层（含默认演示候选）', 'ok');
   }
 
   /** rAF 循环每帧调用：更新 fps 并以 ~4Hz 把统计推给 React 面板。 */
@@ -221,6 +307,14 @@ export class EditorStore {
     this.hover = null;
     this.gesture = null;
     this.rectDraft = null;
+    // 装饰工作区：绑定工程中已有的固定贴片装饰层（没有则清空层绑定，应用时再新建）。
+    const deco = data.layers.find((l) => layerKind(l) === 'decoration') ?? null;
+    this.decoration = createDefaultDecorationWorkspace();
+    if (deco) {
+      this.decoration.layerId = deco.id;
+      this.decoration.candidates = (deco.decorations ?? []).map((d) => ({ ...d, edges: { ...d.edges } }));
+    }
+    this.syncDecorationRegistry();
     // 活动图层默认取最顶层可见图层。
     const visibleTop = [...data.layers].reverse().find((l) => l.visible);
     this.activeLayerId = visibleTop?.id ?? data.layers[data.layers.length - 1]?.id ?? '';
@@ -607,6 +701,8 @@ export class EditorStore {
     const entry = this.history.popUndo();
     if (!entry) return;
     this.model.applyChanges(entry.changes, 'undo');
+    this.restorePoolSnapshots(entry.poolSnapshots, 'undo');
+    this.syncDecorationRegistry();
     this.invalidateChanges(entry.changes);
     this.emit();
     this.scheduleAutosave();
@@ -616,9 +712,22 @@ export class EditorStore {
     const entry = this.history.popRedo();
     if (!entry) return;
     this.model.applyChanges(entry.changes, 'redo');
+    this.restorePoolSnapshots(entry.poolSnapshots, 'redo');
+    this.syncDecorationRegistry();
     this.invalidateChanges(entry.changes);
     this.emit();
     this.scheduleAutosave();
+  }
+
+  /** 撤销/重做时连同装饰候选池一起回滚（保证“可撤销整次生成”）。 */
+  private restorePoolSnapshots(
+    snaps: PoolSnapshot[] | undefined,
+    direction: 'undo' | 'redo',
+  ): void {
+    if (!snaps) return;
+    for (const s of snaps) {
+      this.model.applyDecorationPoolSnapshot(s.layerId, direction === 'undo' ? s.before : s.after);
+    }
   }
 
   private invalidateChanges(changes: ReadonlyArray<{ layerId: string; x: number; y: number }>): void {
@@ -678,6 +787,11 @@ export class EditorStore {
       const layerId = this.activeLayerId;
       if (!this.model.getLayer(layerId)) {
         this.showToast('请先选择一个存在的图层', 'error');
+        return;
+      }
+      if (this.layerKindOf(layerId) === 'decoration') {
+        // 普通地形笔绝不写入装饰层：装饰层格是“候选 id”，必须经边色约束生成器一次落定。
+        this.showToast('固定贴片装饰层不接受地形笔/擦除；请用「装饰花墙」生成器，或切到地形层', 'error');
         return;
       }
       const tx = new StrokeTransaction(this.tool === 'erase' ? '擦除笔划' : '地形笔笔划');
@@ -747,6 +861,11 @@ export class EditorStore {
 
     if (g.kind === 'rect') {
       this.rectDraft = null;
+      if (this.layerKindOf(this.activeLayerId) === 'decoration') {
+        this.showToast('固定贴片装饰层不接受矩形填充/擦除；请用「装饰花墙」生成器', 'error');
+        this.emit();
+        return;
+      }
       const target = this.tool === 'erase' ? null : this.activeTerrainId;
       const targets = planRect(g.start, g.current, target);
       const changes = this.model.commitBatch(this.activeLayerId, targets);
@@ -806,17 +925,276 @@ export class EditorStore {
   private pickAt(cell: GridPoint): void {
     for (const l of [...this.model.data.layers].reverse()) {
       const tid = l.cells[`${cell.x},${cell.y}`];
-      if (tid) {
+      if (!tid) continue;
+      if (layerKind(l) === 'decoration') {
+        // 装饰层拾取：把候选设为生成器锁定候选，并打开装饰工作区（不当作地形笔）。
+        const cand = (l.decorations ?? []).find((d) => d.id === tid);
         this.activeLayerId = l.id;
-        this.activeTerrainId = tid;
-        this.tool = 'brush';
-        const t = this.model.getTerrain(tid);
-        this.showToast(`拾取地形：${t?.name ?? tid}（图层 ${l.name}），已切回地形笔`, 'ok');
-        this.emit();
+        this.decoration.layerId = l.id;
+        this.decoration.candidates = (l.decorations ?? []).map((d) => ({ ...d, edges: { ...d.edges } }));
+        this.decoration.locks[`${cell.x},${cell.y}`] = tid;
+        this.tool = 'inspect';
+        this.setModal('decoration');
+        this.showToast(`拾取装饰候选：${cand?.name ?? tid}，已锁到 (${cell.x}, ${cell.y})`, 'ok');
         return;
       }
+      this.activeLayerId = l.id;
+      this.activeTerrainId = tid;
+      this.tool = 'brush';
+      const t = this.model.getTerrain(tid);
+      this.showToast(`拾取地形：${t?.name ?? tid}（图层 ${l.name}），已切回地形笔`, 'ok');
+      this.emit();
+      return;
     }
     this.showToast('该格没有地形，无法拾取', 'error');
+  }
+
+  // ---- 装饰花墙工作区（固定贴片装饰层 + 边色约束） ----
+
+  /** 取当前装饰工作区输入的签名（改候选/边界/锁定后旧预览立即失效的判定依据）。 */
+  private decorationCurrentSignature(): string {
+    return decorationSignature({
+      region: this.decoration.region,
+      boundary: this.decoration.boundary,
+      locks: this.decoration.locks,
+      candidates: this.decoration.candidates,
+    });
+  }
+
+  /** 任一输入变化后调用：把已有草稿标记为 stale（失效），但不丢弃其统计，便于对照。 */
+  private invalidateDecorationPreview(): void {
+    const sig = this.decorationCurrentSignature();
+    this.decoration.signature = sig;
+    const d = this.decoration.draft;
+    if (d && d.signature !== sig) {
+      this.decoration.draft = {
+        ...d,
+        state: 'stale',
+        applicable: false,
+        message: `输入已变化，旧预览失效（签名不一致）。请重新求解。${d.solve.status === 'solved' ? '' : ''}`,
+      };
+    }
+  }
+
+  /** 打开装饰工作区：仅在尚未绑定装饰层时，用工程里的装饰层候选初始化（不覆盖进行中的编辑）。 */
+  openDecorationWorkspace(): void {
+    if (!this.model) return;
+    const deco = this.model.findDecorationLayer();
+    if (deco && !this.decoration.layerId) {
+      this.decoration.layerId = deco.id;
+      this.decoration.candidates = (deco.decorations ?? []).map((d) => ({ ...d, edges: { ...d.edges } }));
+    } else if (deco && this.decoration.layerId && !this.model.getLayer(this.decoration.layerId)) {
+      // 工作区记录的层已不存在（被删除）：重新绑定到现有装饰层。
+      this.decoration.layerId = deco.id;
+      this.decoration.candidates = (deco.decorations ?? []).map((d) => ({ ...d, edges: { ...d.edges } }));
+    }
+    this.invalidateDecorationPreview();
+    this.emit();
+  }
+
+  setDecorationRegion(region: { x: number; y: number; w: number; h: number }): void {
+    this.decoration.region = { ...region };
+    this.invalidateDecorationPreview();
+    this.emit();
+  }
+
+  setDecorationBoundary(boundary: DecorationBoundary): void {
+    this.decoration.boundary = { ...boundary };
+    this.invalidateDecorationPreview();
+    this.emit();
+  }
+
+  setDecorationBudget(budget: number): void {
+    this.decoration.budget = Math.max(1, Math.floor(budget));
+    // 预算不改变约束本身，但会让结果不同；为稳妥起见旧预览也视为失效。
+    this.invalidateDecorationPreview();
+    this.emit();
+  }
+
+  /** 锁定/解锁某格（candidateId=null 表示解锁）。 */
+  setDecorationLock(cell: string, candidateId: string | null): void {
+    if (candidateId === null) delete this.decoration.locks[cell];
+    else this.decoration.locks[cell] = candidateId;
+    this.invalidateDecorationPreview();
+    this.emit();
+  }
+
+  clearDecorationLocks(): void {
+    this.decoration.locks = {};
+    this.invalidateDecorationPreview();
+    this.emit();
+  }
+
+  /** 候选编辑（新增/更新/删除），每次改动都会让旧预览失效。 */
+  addDecorationCandidate(def: { name: string; atlasIndex: number; edges: DecorationTileDef['edges'] }): DecorationTileDef {
+    const existing = new Set(this.decoration.candidates.map((d) => d.id));
+    let id = uid('deco');
+    while (existing.has(id)) id = uid('deco');
+    const cand: DecorationTileDef = { id, name: def.name, atlasIndex: def.atlasIndex, edges: { ...def.edges } };
+    this.decoration.candidates.push(cand);
+    this.invalidateDecorationPreview();
+    this.emit();
+    return cand;
+  }
+
+  updateDecorationCandidate(id: string, patch: Partial<Omit<DecorationTileDef, 'id'>>): void {
+    const c = this.decoration.candidates.find((d) => d.id === id);
+    if (!c) return;
+    if (patch.name !== undefined) c.name = patch.name;
+    if (patch.atlasIndex !== undefined) c.atlasIndex = patch.atlasIndex;
+    if (patch.edges !== undefined) c.edges = { ...patch.edges };
+    this.invalidateDecorationPreview();
+    this.emit();
+  }
+
+  removeDecorationCandidate(id: string): void {
+    const i = this.decoration.candidates.findIndex((d) => d.id === id);
+    if (i < 0) return;
+    this.decoration.candidates.splice(i, 1);
+    // 删除候选后，指向它的锁定自动失效。
+    for (const key of Object.keys(this.decoration.locks)) {
+      if (this.decoration.locks[key] === id) delete this.decoration.locks[key];
+    }
+    this.invalidateDecorationPreview();
+    this.emit();
+  }
+
+  /** 载入演示候选：两张外观 × 四姿态。 */
+  loadDemoDecorationCandidates(): void {
+    this.decoration.candidates = defaultDecorationCandidates();
+    this.decoration.locks = {};
+    this.invalidateDecorationPreview();
+    this.emit();
+  }
+
+  /** 载入题面 2×2 验收候选（A/B），并把区域设为 2×2。 */
+  loadTwoByTwoPreset(): void {
+    this.decoration.candidates = buildTwoByTwoCandidates();
+    this.decoration.region = { x: 0, y: 0, w: 2, h: 2 };
+    this.decoration.locks = {};
+    this.invalidateDecorationPreview();
+    this.emit();
+    this.showToast('已载入 2×2 验收候选 A/B；可锁定左上为 A 再求解', 'ok');
+  }
+
+  /** 载入长条 + 末端锁定演示（1×6）：上边界锁 B、末格 (0,5) 锁 endcapA（上=A）—— 必然不相容。 */
+  loadStripPreset(): void {
+    this.decoration.candidates = buildStripCandidates();
+    this.decoration.region = buildStripRegion();
+    this.decoration.boundary = { top: 'B', right: null, bottom: null, left: null };
+    this.decoration.locks = { '0,5': 'endcapA' };
+    this.invalidateDecorationPreview();
+    this.emit();
+    this.showToast('已载入长条演示：1×6，上边界锁 B、末格 (0,5) 锁 endcapA（上=A）；求解可见末端约束的传播与失败', 'ok');
+  }
+
+  /** 求解当前工作区（不写入正式层），结果写入草稿。 */
+  runDecorationSolve(): DecorationDraft {
+    const ws = this.decoration;
+    const sig = this.decorationCurrentSignature();
+    ws.signature = sig;
+    const input: DecorationConstraintInput = {
+      region: ws.region,
+      boundary: ws.boundary,
+      locks: ws.locks,
+      candidates: ws.candidates,
+    };
+    const solve = solveDecoration(input, { budget: ws.budget });
+    let verify: DecorationVerifyResult | null = null;
+    let applicable = false;
+    let message = solve.message;
+    if (solve.status === 'solved' && solve.assignment) {
+      verify = verifyDecorationAssignment(input, solve.assignment);
+      applicable = verify.ok;
+      message = verify.ok
+        ? `已解出 ${solve.stats.cells} 格，独立逐边检查 ${verify.pairs.length} 对 + ${verify.boundaryChecks.length} 条边界全部通过，可一次应用`
+        : `求解器给出了铺排，但独立检查未通过：${verify.conflicts[0] ?? '未知原因'}`;
+    }
+    const draft: DecorationDraft = {
+      signature: sig,
+      solve,
+      verify,
+      applicable,
+      state: 'known',
+      message,
+    };
+    ws.draft = draft;
+    this.emit();
+    return draft;
+  }
+
+  /** 清空当前草稿（不影响正式层）。 */
+  discardDecorationDraft(): void {
+    this.decoration.draft = null;
+    this.emit();
+  }
+
+  /** 当前草稿是否可一键应用（必须是未失效、已解出且独立检查通过）。 */
+  canApplyDecoration(): boolean {
+    const d = this.decoration.draft;
+    return !!(d && d.state === 'known' && d.applicable && d.signature === this.decorationCurrentSignature());
+  }
+
+  /**
+   * 一次应用：把草稿整段写入固定贴片装饰层，作为单条可撤销历史。
+   * 只有 solved + 独立检查通过才允许；若目标装饰层不存在则新建（候选池随之一并建立）。
+   * 预算不足/无解/失效时拒绝写入，保留草案，绝不把半面墙涂进正式层。
+   */
+  applyDecorationGeneration(): boolean {
+    if (!this.model) return false;
+    const ws = this.decoration;
+    const draft = ws.draft;
+    if (!draft || draft.state !== 'known' || !draft.applicable || !draft.solve.assignment || !draft.verify?.ok) {
+      this.showToast('当前没有可应用的完整铺排（未解出/未通过独立检查/预览已失效）', 'error');
+      return false;
+    }
+    const sig = this.decorationCurrentSignature();
+    if (sig !== draft.signature) {
+      this.showToast('输入自上次求解后已变化，旧预览已失效，请重新求解', 'error');
+      return false;
+    }
+
+    // 目标层：已有装饰层则复用其 id；否则新建（候选池随后整体写入）。
+    let targetLayerId: string = ws.layerId ?? '';
+    let layer = targetLayerId ? this.model.getLayer(targetLayerId) : undefined;
+    if (!layer || layerKind(layer) !== 'decoration') {
+      const created = this.model.addDecorationLayer('装饰花墙', ws.candidates);
+      targetLayerId = created.id;
+      ws.layerId = created.id;
+    }
+
+    // 只写入区域内的格；每格恰好一个候选 id。
+    const targets = new Map<string, string | null>();
+    for (const [key, cid] of Object.entries(draft.solve.assignment)) {
+      targets.set(key, cid);
+    }
+    const { changes, poolBefore, poolAfter } = this.model.applyDecorationGeneration(targetLayerId, targets, ws.candidates);
+    const poolSnapshots: PoolSnapshot[] =
+      poolBefore && poolAfter ? [{ layerId: targetLayerId, before: poolBefore, after: poolAfter }] : [];
+    if (changes.length > 0) {
+      this.invalidateChanges(changes);
+      this.history.push({
+        label: '装饰花墙生成',
+        changes,
+        layerIds: [targetLayerId],
+        poolSnapshots,
+      });
+    }
+    this.syncDecorationRegistry();
+    // 应用后把工作区候选同步为“已落库的池”，避免下次打开时出现未落库的差异。
+    ws.candidates = (this.model.getLayer(targetLayerId)?.decorations ?? []).map((d) => ({ ...d, edges: { ...d.edges } }));
+    ws.draft = null;
+    this.activeLayerId = targetLayerId;
+    this.modal = null;
+    this.emit();
+    this.scheduleAutosave();
+    this.showToast(`已一次应用 ${changes.length} 格到固定贴片装饰层（单条历史，可整次撤销）`, 'ok');
+    return true;
+  }
+
+  /** 只读地取当前工程里的装饰层（工作区展示用）。 */
+  currentDecorationLayer() {
+    return this.decoration.layerId ? this.model?.getLayer(this.decoration.layerId) ?? null : null;
   }
 
   // ---- 帧渲染 ----
@@ -829,28 +1207,62 @@ export class EditorStore {
   /** 统计面板用：当前选中格的派生信息。 */
   inspectSelected(): {
     ref: CellRef;
+    kind: 'terrain' | 'decoration';
     terrainId: string | null;
     terrainName: string | null;
     mask: number | null;
     atlasIndex: number | null;
     col: number | null;
     row: number | null;
+    /** 装饰层专用：候选边色与图集贴片是否存在。 */
+    decorationEdges?: { top: string; right: string; bottom: string; left: string } | null;
   } | null {
     const ref = this.selected;
     if (!ref || !this.model) return null;
     const layer = this.model.getLayer(ref.layerId);
     if (!layer) return null;
-    const tid = layer.cells[`${ref.x},${ref.y}`] ?? null;
-    if (!tid) return { ref, terrainId: null, terrainName: null, mask: null, atlasIndex: null, col: null, row: null };
-    const terrain = this.model.getTerrain(tid);
-    if (!terrain || !this.atlas) {
-      return { ref, terrainId: tid, terrainName: null, mask: null, atlasIndex: null, col: null, row: null };
+    const kind = layerKind(layer);
+    const cid = layer.cells[`${ref.x},${ref.y}`] ?? null;
+    if (!cid) {
+      return { ref, kind, terrainId: null, terrainName: null, mask: null, atlasIndex: null, col: null, row: null };
     }
-    const mask = computeMask(layer, ref.x, ref.y, tid);
+    if (kind === 'decoration') {
+      const cand = (layer.decorations ?? []).find((d) => d.id === cid);
+      if (!cand || !this.atlas) {
+        return {
+          ref,
+          kind,
+          terrainId: cid,
+          terrainName: cand?.name ?? null,
+          mask: null,
+          atlasIndex: cand?.atlasIndex ?? null,
+          col: null,
+          row: null,
+          decorationEdges: cand?.edges ?? null,
+        };
+      }
+      return {
+        ref,
+        kind,
+        terrainId: cid,
+        terrainName: cand.name,
+        mask: null,
+        atlasIndex: cand.atlasIndex,
+        col: cand.atlasIndex % this.atlas.info.cols,
+        row: Math.floor(cand.atlasIndex / this.atlas.info.cols),
+        decorationEdges: { ...cand.edges },
+      };
+    }
+    const terrain = this.model.getTerrain(cid);
+    if (!terrain || !this.atlas) {
+      return { ref, kind, terrainId: cid, terrainName: null, mask: null, atlasIndex: null, col: null, row: null };
+    }
+    const mask = computeMask(layer, ref.x, ref.y, cid);
     const index = atlasIndexFor(terrain, mask);
     return {
       ref,
-      terrainId: tid,
+      kind,
+      terrainId: cid,
       terrainName: terrain.name,
       mask,
       atlasIndex: index,

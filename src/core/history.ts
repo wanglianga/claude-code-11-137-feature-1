@@ -3,7 +3,14 @@
 // 每个 entry 保存全部 CellChange（含 before/after 地形身份）。
 // 撤销只恢复身份，接头掩码与块内容由渲染层依据新身份重新计算，绝不恢复屏幕像素。
 
-import type { CellChange } from './types';
+import type { CellChange, DecorationTileDef } from './types';
+
+/** 历史中携带的候选池快照（仅当一次操作改动了装饰候选池时才记录）。 */
+export interface PoolSnapshot {
+  layerId: string;
+  before: DecorationTileDef[];
+  after: DecorationTileDef[];
+}
 
 export interface HistoryEntry {
   id: number;
@@ -12,6 +19,11 @@ export interface HistoryEntry {
   changes: CellChange[];
   /** 该操作影响到的图层（用于失效块），通常一个。 */
   layerIds: string[];
+  /**
+   * 若本次操作改动了某个装饰层的候选池（例如整套生成写入了新的旋转/镜像候选），
+   * 则记录池的前后快照；撤销/重做时连同格变化一起回滚，保证“撤销整次生成”。
+   */
+  poolSnapshots?: PoolSnapshot[];
 }
 
 const HISTORY_LIMIT = 120;

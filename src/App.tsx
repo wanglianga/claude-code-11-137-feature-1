@@ -10,6 +10,7 @@ import { ExportDialog } from './components/ExportDialog';
 import { ProjectsDialog } from './components/ProjectsDialog';
 import { SelfTestDialog } from './components/SelfTestDialog';
 import { HelpDialog } from './components/HelpDialog';
+import { DecorationDialog } from './components/DecorationDialog';
 import { Icon } from './components/Icon';
 
 const TOOL_KEYS: Record<string, 'inspect' | 'brush' | 'rect' | 'erase' | 'pick' | 'pan'> = {
@@ -116,6 +117,7 @@ export function App() {
       {store.modal === 'projects' && <ProjectsDialog />}
       {store.modal === 'selftest' && <SelfTestDialog />}
       {store.modal === 'help' && <HelpDialog />}
+      {store.modal === 'decoration' && <DecorationDialog />}
 
       <div className="toast-stack">
         {store.toast && (

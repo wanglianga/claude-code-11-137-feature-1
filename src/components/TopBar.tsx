@@ -112,6 +112,14 @@ export function TopBar() {
           <Icon name="play" />
           <span className="btn-label">自检</span>
         </button>
+        <button
+          className="icon-btn"
+          title="装饰花墙生成（固定贴片装饰层 · 边色相邻约束）"
+          onClick={() => store.setModal('decoration')}
+        >
+          <Icon name="layers" />
+          <span className="btn-label">装饰花墙</span>
+        </button>
         <button className="icon-btn" title="载入跨块验证演示工程" onClick={() => store.loadDemoProject()}>
           <Icon name="spark" />
           <span className="btn-label">演示工程</span>

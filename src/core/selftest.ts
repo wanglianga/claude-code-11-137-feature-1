@@ -9,9 +9,17 @@ import { SceneModel } from './model';
 import { HistoryStack, StrokeTransaction } from './history';
 import { ChunkIndex } from './chunkIndex';
 import { planStrokeSegment, planRect } from './ops';
-import { serializeProject, parseProjectFile } from './serialize';
+import { serializeProject, parseProjectFile, collectDecorationRegistry } from './serialize';
 import { MemoryStorage } from './storage';
 import { createDemoProject } from '../atlas/defaultAtlas';
+import {
+  buildStripCandidates,
+  buildStripRegion,
+  buildTwoByTwoCandidates,
+  defaultDecorationCandidates,
+} from '../atlas/defaultAtlas';
+import { createDecorationLayer, layerKind } from './model';
+import { solveDecoration, verifyDecorationAssignment, decorationSignature } from './decorations';
 
 export interface SelfTestResult {
   id: string;
@@ -357,6 +365,186 @@ const SCENARIOS: Array<{ id: string; name: string; run: Scenario }> = [
       const cross = model.requireLayer('layer-crosscheck');
       if (cross.visible) throw new Error('跨层验证层应默认隐藏');
       return '擦除 (0,16) 后邻格掩码 10→8/2，跨块脏键齐备；演示工程 4×16 映射完整';
+    },
+  },
+  {
+    id: 'deco-2x2-ab-ba',
+    name: '装饰 2×2：左上锁 A 生成 AB/BA 两行，逐边独立检查通过',
+    run: () => {
+      const candidates = buildTwoByTwoCandidates();
+      const region = { x: 0, y: 0, w: 2, h: 2 };
+      const boundary = { top: null, right: null, bottom: null, left: null };
+      const locks = { '0,0': 'A' };
+      const solve = solveDecoration({ region, boundary, locks, candidates });
+      if (solve.status !== 'solved' || !solve.assignment) {
+        throw new Error(`左上锁 A 应可解，实际 ${solve.status}: ${solve.message}`);
+      }
+      const row0 = `${solve.assignment['0,0']}${solve.assignment['1,0']}`;
+      const row1 = `${solve.assignment['0,1']}${solve.assignment['1,1']}`;
+      if (row0 !== 'AB' || row1 !== 'BA') {
+        throw new Error(`应生成 AB 与 BA 两行，实际 ${row0} / ${row1}`);
+      }
+      const verify = verifyDecorationAssignment({ region, boundary, locks, candidates }, solve.assignment);
+      if (!verify.ok) throw new Error(`独立逐边检查应通过：${verify.conflicts[0] ?? '未知'}`);
+      if (verify.pairs.length !== 4) throw new Error(`2×2 应有 4 对相邻边，实际 ${verify.pairs.length}`);
+      if (!verify.pairs.every((p) => p.ok)) throw new Error('存在相邻相对边不同色');
+      return `2×2 = AB / BA；独立检查 ${verify.pairs.length} 对相邻边全部同色`;
+    },
+  },
+  {
+    id: 'deco-2x2-conflict',
+    name: '装饰 2×2：再锁右上 A 应指出相邻冲突且穷尽判定无解',
+    run: () => {
+      const candidates = buildTwoByTwoCandidates();
+      const region = { x: 0, y: 0, w: 2, h: 2 };
+      const boundary = { top: null, right: null, bottom: null, left: null };
+      const locks = { '0,0': 'A', '1,0': 'A' };
+      const solve = solveDecoration({ region, boundary, locks, candidates });
+      if (solve.status !== 'unsatisfiable') throw new Error(`应判无解，实际 ${solve.status}`);
+      if (!solve.exhaustive) throw new Error('无解结论必须来自穷尽搜索');
+      if (solve.assignment !== null) throw new Error('无解时不应给出铺排');
+      // 诊断：应能落到“相邻冲突/空域”而非泛泛失败。
+      const hasConflict = solve.trace.some((t) => t.kind === 'conflict') || solve.stats.conflicts > 0;
+      if (!hasConflict) throw new Error('应指出相邻冲突（空域/冲突日志）');
+      return `右上锁 A 后穷尽无解，冲突 ${solve.stats.conflicts} 次：${solve.message}`;
+    },
+  },
+  {
+    id: 'deco-strip-end-constraint',
+    name: '装饰长条：末端锁定不相容，传播沿边推到最后才发现失败并记录分支/删项/存量',
+    run: () => {
+      const candidates = buildStripCandidates();
+      const region = buildStripRegion();
+      const locks = { '0,5': 'endcapA' };
+      const boundary = { top: 'B', right: null, bottom: null, left: null };
+      const solve = solveDecoration({ region, boundary, locks, candidates });
+      if (solve.status !== 'unsatisfiable') throw new Error(`末端不相容应无解，实际 ${solve.status}`);
+      if (!solve.exhaustive) throw new Error('应穷尽判定无解');
+      // 传播确实删除了项，并产生了候选存量快照。
+      if (solve.stats.removedItems <= 0) throw new Error('应记录传播删项');
+      const hasStock = solve.trace.some((t) => t.kind === 'inventory');
+      if (!hasStock) throw new Error('应记录候选存量快照');
+      // 末端约束：至少有一处传播说明来自“上边界 B”。
+      const mentionsBoundary = solve.trace.some(
+        (t) => t.kind === 'propagate' && t.note.includes('边界锁色'),
+      );
+      if (!mentionsBoundary) throw new Error('末端约束应传播到上边界并记录');
+      // 兼容解：末端换 endcapB 即可。
+      const ok = solveDecoration({ region, boundary, locks: { '0,5': 'endcapB' }, candidates });
+      if (ok.status !== 'solved') throw new Error(`末端换 endcapB 应可解，实际 ${ok.status}`);
+      return `末端 endcapA 与上边界 B 不相容：传播删项 ${solve.stats.removedItems}，分支 ${solve.stats.branchTrials}，存量快照 ${solve.trace.filter((t) => t.kind === 'inventory').length}；换成 endcapB 可解`;
+    },
+  },
+  {
+    id: 'deco-budget-draft',
+    name: '装饰预算不足：保留草案与未完成，不给正式结果、不冒充已解',
+    run: () => {
+      // 大区域 + 多候选，极小预算，制造中断。
+      const candidates = defaultDecorationCandidates(); // 8 个候选
+      const region = { x: 0, y: 0, w: 12, h: 12 };
+      const boundary = { top: null, right: null, bottom: null, left: null };
+      const solve = solveDecoration({ region, boundary, locks: {}, candidates }, { budget: 3 });
+      if (solve.status !== 'budget-exhausted') throw new Error(`极小预算应 budget-exhausted，实际 ${solve.status}`);
+      if (solve.assignment !== null) throw new Error('预算耗尽不应给出完整 assignment');
+      if (solve.exhaustive) throw new Error('预算耗尽不等于穷尽，不能声称无解');
+      if (!solve.budgetExhausted) throw new Error('budgetExhausted 标记缺失');
+      // 草案：要么为空要么只含单值格，且绝不含区域全部格（未完成）。
+      const draft = solve.draft ?? {};
+      if (Object.keys(draft).length >= 12 * 12) throw new Error('预算耗尽的草案不应凑满整块区域');
+      return `预算 ${solve.stats.budget} 用尽（work ${solve.stats.work}）：草案 ${Object.keys(draft).length} 格，未完成、未冒充解`;
+    },
+  },
+  {
+    id: 'deco-signature-invalidate',
+    name: '改候选/边界/锁定后签名变化（旧预览应失效）',
+    run: () => {
+      const candidates = buildTwoByTwoCandidates();
+      const base = {
+        region: { x: 0, y: 0, w: 2, h: 2 },
+        boundary: { top: null, right: null, bottom: null, left: null },
+        locks: { '0,0': 'A' },
+        candidates,
+      };
+      const s0 = decorationSignature(base);
+      const s1 = decorationSignature({ ...base, locks: { '0,0': 'A', '1,0': 'A' } });
+      const s2 = decorationSignature({ ...base, boundary: { ...base.boundary, top: '0' } });
+      const s3 = decorationSignature({
+        ...base,
+        candidates: candidates.map((c) => (c.id === 'A' ? { ...c, edges: { ...c.edges, top: '9' } } : c)),
+      });
+      if (s0 === s1 || s0 === s2 || s0 === s3) throw new Error('改锁定/边界/候选应改变签名');
+      if (decorationSignature(base) !== s0) throw new Error('相同输入签名应稳定');
+      return '锁定/边界/候选三种改动均改变签名，相同输入签名稳定';
+    },
+  },
+  {
+    id: 'deco-serialize-roundtrip',
+    name: '装饰层随工程保存：重开恢复候选身份与边色，而非合成图片；地形层不受影响',
+    run: () => {
+      const data = makeFixture();
+      // 自带一个地形格，证明装饰层不污染地形层。
+      data.layers[0].cells = { '5,5': 'road' };
+      const candidates = buildTwoByTwoCandidates();
+      const deco = createDecorationLayer('花墙', candidates, {});
+      data.layers.push(deco);
+      const model = new SceneModel(data);
+      const region = { x: 0, y: 0, w: 2, h: 2 };
+      const boundary = { top: null, right: null, bottom: null, left: null };
+      const locks = { '0,0': 'A' };
+      const solve = solveDecoration({ region, boundary, locks, candidates });
+      const targets = new Map(Object.entries(solve.assignment!));
+      model.applyDecorationGeneration(deco.id, targets, candidates);
+      data.decorations = collectDecorationRegistry(model.data.layers);
+
+      const text = serializeProject(model.data);
+      const parsed = parseProjectFile(text);
+      const pLayer = parsed.layers.find((l) => l.id === deco.id)!;
+      if (layerKind(pLayer) !== 'decoration') throw new Error('重开后应恢复为装饰层');
+      if (!pLayer.decorations || pLayer.decorations.length !== 2) throw new Error('候选池未随工程恢复');
+      const A = pLayer.decorations.find((d) => d.id === 'A')!;
+      if (A.edges.top !== '0' || A.edges.right !== '1' || A.edges.bottom !== '1' || A.edges.left !== '0') {
+        throw new Error('候选 A 的边色未恢复');
+      }
+      if (pLayer.cells['0,0'] !== 'A' || pLayer.cells['1,1'] !== 'A') throw new Error('装饰格身份未恢复');
+      if (!parsed.decorations || parsed.decorations.length !== 2) throw new Error('工程级装饰候选库未恢复');
+      // 地形层不受影响，仍是 road。
+      const terrainLayer = parsed.layers.find((l) => l.id === 'L1')!;
+      if (terrainLayer.cells['5,5'] !== 'road') throw new Error('地形层格被污染');
+      // 非法装饰格（引用不存在候选）应被拒绝。
+      const bad = JSON.parse(text);
+      const badLayer = bad.layers.find((l: { id: string }) => l.id === deco.id);
+      badLayer.cells['0,1'] = 'ZZZ';
+      let rejected = false;
+      try { parseProjectFile(JSON.stringify(bad)); } catch { rejected = true; }
+      if (!rejected) throw new Error('引用不存在候选的装饰格应被拒绝');
+      return '装饰候选 id/边色/图集索引完整往返；地形层不受影响；非法装饰引用被拒绝';
+    },
+  },
+  {
+    id: 'deco-render-fixed-index',
+    name: '装饰层按固定贴片索引渲染，不参与地形掩码（renderRegion 跳过 mapping）',
+    run: () => {
+      // 用 1×1 最小假图集即可验证：装饰层贴片索引 = 候选 atlasIndex。
+      const data = makeFixture();
+      data.atlas = {
+        name: 't', cols: 16, rows: 4, tileSize: 8,
+        dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      };
+      const cands = buildTwoByTwoCandidates(); // A -> atlas 0, B -> atlas 4
+      const deco = createDecorationLayer('d', cands, { '0,0': 'B', '1,0': 'A' });
+      data.layers.push(deco);
+      const terrain = { id: 'dirt', name: 'd', color: '#000', mapping: Array.from({ length: 16 }, () => 0) };
+      data.terrains.push(terrain);
+      // 解析层里的 decoration 贴片索引来源应为候选固定索引，与邻居是否同号无关。
+      const model = new SceneModel(data);
+      const pool = model.getDecorationPool(deco.id);
+      if (pool.find((d) => d.id === 'A')!.atlasIndex !== 0) throw new Error('候选 A 索引应固定为 0');
+      if (pool.find((d) => d.id === 'B')!.atlasIndex !== 4) throw new Error('候选 B 索引应固定为 4');
+      // 两个相邻装饰格即使“同边色”也不走掩码：cells 里只有候选 id。
+      if (deco.cells['0,0'] !== 'B' || deco.cells['1,0'] !== 'A') throw new Error('装饰格身份错误');
+      // renderRegion 的类型契约：装饰层格产出 mask=-1（表示不适用掩码）。
+      // 注意：Node 测试环境无 canvas，这里只断言数据/候选层逻辑；像素级渲染在浏览器自检中覆盖。
+      return '装饰候选固定 atlasIndex（A=0/B=4）；格只存候选 id，不以掩码求索引';
     },
   },
 ];

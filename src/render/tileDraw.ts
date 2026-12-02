@@ -4,6 +4,7 @@
 import type { AtlasInfo, ProjectData, RegionRect, RenderStats, TerrainDef } from '../core/types';
 import { atlasIndexFor, computeMask } from '../core/masks';
 import { cellKey } from '../core/coords';
+import { layerKind } from '../core/model';
 
 export interface AtlasSource {
   /** HTMLCanvasElement（内置图集）或 HTMLImageElement（重开/上传）。 */
@@ -18,6 +19,30 @@ export interface CellRenderInfo {
   terrainId: string;
   mask: number;
   atlasIndex: number;
+}
+
+/**
+ * 按“固定图集索引”绘制一个贴片（装饰层专用：贴片索引来自候选定义，绝不按掩码求）。
+ * 与 drawAtlasTile 共用图集裁剪与统计口径，但完全绕开 terrain.mapping。
+ */
+export function drawAtlasTileByIndex(
+  ctx: CanvasRenderingContext2D,
+  atlas: AtlasSource,
+  atlasIndex: number,
+  dx: number,
+  dy: number,
+  destSize: number,
+  stats?: RenderStats,
+): void {
+  const cols = atlas.info.cols;
+  const col = atlasIndex % cols;
+  const row = Math.floor(atlasIndex / cols);
+  const ts = atlas.info.tileSize;
+  ctx.drawImage(atlas.image, col * ts, row * ts, ts, ts, dx, dy, destSize, destSize);
+  if (stats) {
+    stats.frameTileBlits += 1;
+    stats.tileBlitsTotal += 1;
+  }
 }
 
 /** 绘制一个图集贴片到目标矩形，并累计贴片绘制计数。 */
@@ -94,6 +119,29 @@ export function renderRegion(
     renderedLayerIds.push(layer.id);
     ctx.save();
     ctx.globalAlpha = layer.opacity;
+    if (layerKind(layer) === 'decoration') {
+      // 装饰层：格值是候选 id，贴片索引直接取候选定义（固定贴片，不按掩码求）。
+      const byId = new Map((layer.decorations ?? []).map((d) => [d.id, d]));
+      for (let y = rect.y; y < rect.y + rect.h; y++) {
+        for (let x = rect.x; x < rect.x + rect.w; x++) {
+          const cid = layer.cells[cellKey(x, y)];
+          if (!cid) continue;
+          const cand = byId.get(cid);
+          if (!cand) continue;
+          drawAtlasTileByIndex(
+            ctx,
+            atlas,
+            cand.atlasIndex,
+            (x - rect.x) * tilePx,
+            (y - rect.y) * tilePx,
+            tilePx,
+          );
+          cells.push({ x, y, layerId: layer.id, terrainId: cid, mask: -1, atlasIndex: cand.atlasIndex });
+        }
+      }
+      ctx.restore();
+      continue;
+    }
     for (let y = rect.y; y < rect.y + rect.h; y++) {
       for (let x = rect.x; x < rect.x + rect.w; x++) {
         const tid = layer.cells[cellKey(x, y)];

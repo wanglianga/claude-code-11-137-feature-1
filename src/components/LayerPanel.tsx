@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useStore } from '../editor/useStore';
 import { Icon } from './Icon';
 import { parseCellKey } from '../core/coords';
+import { layerKind } from '../core/model';
 
 export function LayerPanel() {
   const store = useStore();
@@ -34,8 +35,11 @@ export function LayerPanel() {
       <div className="section-head">
         <span>图层（{layers.length}）· 上为顶层</span>
         <div className="head-actions">
-          <button className="mini-btn" title="新建图层" onClick={() => store.addLayer()}>
+          <button className="mini-btn" title="新建地形图层" onClick={() => store.addLayer()}>
             <Icon name="plus" />
+          </button>
+          <button className="mini-btn" title="新建固定贴片装饰层" onClick={() => store.addDecorationLayer()}>
+            <Icon name="layers" />
           </button>
         </div>
       </div>
@@ -87,10 +91,14 @@ export function LayerPanel() {
                     title="双击重命名"
                   >
                     {l.name}
+                    {layerKind(l) === 'decoration' && (
+                      <span className="proj-tag" style={{ marginLeft: 6, fontSize: 9.5 }}>贴片装饰</span>
+                    )}
                   </div>
                 )}
                 <div className="layer-meta">
                   {cellCount(l.id)} 格 · {l.visible ? `不透明度 ${Math.round(l.opacity * 100)}%` : '已隐藏'}
+                  {layerKind(l) === 'decoration' && ` · 候选 ${(l.decorations ?? []).length}`}
                   <br />
                   {boundsOf(l.id)}
                 </div>

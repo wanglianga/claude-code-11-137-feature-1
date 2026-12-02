@@ -2,7 +2,14 @@
 // 编辑来源只有：图层格 -> 地形身份、地形的 16 项映射表、图集资源。
 // 绝不在格数据里保存“当前接头索引/掩码”——那些是渲染期派生值。
 
-import type { AtlasInfo, LayerData, ProjectData, TerrainDef } from './types';
+import type {
+  AtlasInfo,
+  DecorationTileDef,
+  LayerData,
+  LayerKind,
+  ProjectData,
+  TerrainDef,
+} from './types';
 import { validateMapping } from './masks';
 import { uid } from './model';
 
@@ -26,15 +33,42 @@ export function serializeProject(data: ProjectData): string {
       color: t.color,
       mapping: [...t.mapping],
     })),
-    layers: data.layers.map((l) => ({
-      id: l.id,
-      name: l.name,
-      visible: l.visible,
-      opacity: l.opacity,
-      cells: { ...l.cells },
-    })),
+    layers: data.layers.map((l) => {
+      const kind: LayerKind = l.kind === 'decoration' ? 'decoration' : 'terrain';
+      const out: Record<string, unknown> = {
+        id: l.id,
+        name: l.name,
+        visible: l.visible,
+        opacity: l.opacity,
+        kind,
+        cells: { ...l.cells },
+      };
+      // 装饰层必须把候选池（含边色与图集贴片索引）随工程保存，
+      // 这样重开时恢复的是“可再编辑的候选身份”，而不是一张失去含义的合成图。
+      if (kind === 'decoration') {
+        out.decorations = (l.decorations ?? []).map((d) => ({
+          id: d.id,
+          name: d.name,
+          atlasIndex: d.atlasIndex,
+          edges: { ...d.edges },
+        }));
+      }
+      return out;
+    }),
   };
   return JSON.stringify(plain, null, 2);
+}
+
+/** 汇聚各装饰层候选，得到工程级“装饰候选库”（同 id 去重，保留首次定义）。 */
+export function collectDecorationRegistry(layers: LayerData[]): DecorationTileDef[] {
+  const map = new Map<string, DecorationTileDef>();
+  for (const l of layers) {
+    if (l.kind !== 'decoration') continue;
+    for (const d of l.decorations ?? []) {
+      if (!map.has(d.id)) map.set(d.id, { ...d, edges: { ...d.edges } });
+    }
+  }
+  return Array.from(map.values());
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -46,6 +80,16 @@ function expectFiniteInt(v: unknown, name: string): number {
     throw new Error(`字段 ${name} 必须是整数，实际: ${String(v)}`);
   }
   return v;
+}
+
+/** 边色标签：非空字符串（惯例为单字符）；缺失或非法直接拒绝，避免“无标签”的墙上出现不明接缝。 */
+function readColorLabel(v: unknown, name: string): string {
+  if (typeof v !== 'string' || v.trim() === '') {
+    throw new Error(`字段 ${name} 必须是非空字符串（边色标签）`);
+  }
+  const t = v.trim();
+  if (t.length > 8) throw new Error(`字段 ${name} 的边色标签过长: ${t}`);
+  return t;
 }
 
 /** 严格解析并校验工程文件；失败时抛出带中文说明的 Error。 */
@@ -125,6 +169,48 @@ export function parseProjectFile(text: string): ProjectData {
     if (layerIds.has(id)) throw new Error(`图层 id 重复: ${id}`);
     layerIds.add(id);
     if (!isPlainObject(l.cells)) throw new Error(`图层 ${id} 缺少 cells 对象`);
+   // 缺省按地形层；显式写了非法 kind 时视为地形层（保持向后兼容）。
+    const kind: LayerKind = l.kind === 'decoration' ? 'decoration' : 'terrain';
+
+    // 装饰层候选池（仅装饰层解析；地形层即使带了也丢弃，防止污染掩码语义）。
+    let decorations: DecorationTileDef[] | undefined;
+    let candidateIds: Set<string> | null = null;
+
+    if (kind === 'decoration') {
+      if (l.decorations !== undefined && !Array.isArray(l.decorations)) {
+        throw new Error(`装饰层 ${id} 的 decorations 必须是数组`);
+      }
+      const pool: DecorationTileDef[] = [];
+      const candIds = new Set<string>();
+      const rawPool = Array.isArray(l.decorations) ? l.decorations : [];
+      for (let j = 0; j < rawPool.length; j++) {
+        const d = rawPool[j];
+        if (!isPlainObject(d)) throw new Error(`装饰层 ${id} 的候选 [${j}] 必须是对象`);
+        const cid = typeof d.id === 'string' && d.id ? d.id : uid('deco');
+        if (candIds.has(cid)) throw new Error(`装饰层 ${id} 候选 id 重复: ${cid}`);
+        candIds.add(cid);
+        const atlasIndex = expectFiniteInt(d.atlasIndex, `decorations[${j}].atlasIndex`);
+        if (atlasIndex < 0 || atlasIndex >= atlasTileCount) {
+          throw new Error(`装饰层 ${id} 候选 ${cid} 的图集索引 ${atlasIndex} 超出范围（共 ${atlasTileCount} 格）`);
+        }
+        if (!isPlainObject(d.edges)) throw new Error(`装饰层 ${id} 候选 ${cid} 缺少 edges`);
+        const edges = {
+          top: readColorLabel(d.edges.top, `decorations[${j}].edges.top`),
+          right: readColorLabel(d.edges.right, `decorations[${j}].edges.right`),
+          bottom: readColorLabel(d.edges.bottom, `decorations[${j}].edges.bottom`),
+          left: readColorLabel(d.edges.left, `decorations[${j}].edges.left`),
+        };
+        pool.push({
+          id: cid,
+          name: typeof d.name === 'string' && d.name ? d.name : cid,
+          atlasIndex,
+          edges,
+        });
+      }
+      decorations = pool;
+      candidateIds = candIds;
+    }
+
     const cells: Record<string, string> = {};
     for (const [key, tid] of Object.entries(l.cells)) {
       // 键必须是整数坐标 "x,y"（允许负号）。
@@ -135,21 +221,25 @@ export function parseProjectFile(text: string): ProjectData {
       if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y)) {
         throw new Error(`图层 ${id} 格坐标超出安全整数范围: ${key}`);
       }
-      if (typeof tid !== 'string' || !terrainIds.has(tid)) {
-        throw new Error(`图层 ${id} 的格 ${key} 引用了不存在的地形: ${String(tid)}`);
+      if (typeof tid !== 'string' || !(candidateIds ? candidateIds.has(tid) : terrainIds.has(tid))) {
+        const expected = candidateIds ? '装饰候选' : '地形';
+        throw new Error(`图层 ${id} 的格 ${key} 引用了不存在的${expected}: ${String(tid)}`);
       }
       cells[`${x},${y}`] = tid; // 规范化键
     }
     const opacity = typeof l.opacity === 'number' && Number.isFinite(l.opacity)
       ? Math.min(1, Math.max(0, l.opacity))
       : 1;
-    layers.push({
+    const layer: LayerData = {
       id,
       name: typeof l.name === 'string' && l.name ? l.name : `图层 ${i + 1}`,
       visible: typeof l.visible === 'boolean' ? l.visible : true,
       opacity,
       cells,
-    });
+      kind,
+    };
+    if (kind === 'decoration') layer.decorations = decorations ?? [];
+    layers.push(layer);
   }
 
   return {
@@ -162,6 +252,7 @@ export function parseProjectFile(text: string): ProjectData {
     atlas,
     terrains,
     layers,
+    decorations: collectDecorationRegistry(layers),
   };
 }
 

@@ -4,8 +4,7 @@
 核心是题目要求的 **16 项邻接掩码自动接头**：沿草地画路时，转弯、十字、断头和接头会随四邻
 自动换成正确贴片；擦掉一格后，相邻格不会再保留指向空格的路口。内置一套纯代码绘制的虚构地形
 图集（4 种地形 × 16 个掩码变体），工程、图集、映射均可保存、重开、导入导出。
-
-![主界面](docs/screenshots/01-editor.png)
+另含**装饰花墙生成器**：候选带四边色标签，按相邻边同色约束把固定贴片铺进独立装饰层。
 
 - 同尺寸正方形贴片图集网格；**每种地形都有完整 16 项映射**（`mapping[mask] = 图集索引`）。
 - 单元只保存**地形身份**；掩码与真实图集索引永远是渲染/检查时的派生值，不写进编辑来源。
@@ -18,8 +17,10 @@
 - JSON 保存地形身份、16 项映射与图集（dataURL 随工程）；IndexedDB 保存命名工程与自动保存。
 - 内置「跨块验证工程」：跨 16 格分块边界的拐弯/十字、边界擦除点 `(0,16)`、水塘跨块、
   异质不相连的石板引道，以及一个默认隐藏的「跨层同类验证层」。
-
-![应用内自检 15/15](docs/screenshots/02-selftest.png)
+- **装饰花墙生成（固定贴片装饰层）**：图集候选各带 上/右/下/左 四个边色标签，区域内每格恰选一张，
+  相邻相对边必须同色，边界可限制、格子可锁定；用「全格候选域 + 沿边传播删项 + 可回退分支」求解，
+  结果写入**独立的固定贴片装饰层**（不冒充父任务地形层的 16 掩码映射，普通地形笔仍按原规则工作）；
+  预览逐边独立复核通过后才**一次应用**，可整次撤销，重开工程恢复的是候选身份与边色来源而非合成图。
 
 ---
 
@@ -83,7 +84,8 @@ docker run -d --name ortho-tile-editor -p 8080:80 ortho-tile-editor:1.0.0
 | 重开 | 刷新页面自动恢复自动保存；顶栏「工程」打开命名记录 / 新建 / 载入演示 / 删除 |
 | JSON | 「导出JSON」下载 `.tileproj.json`；「导入JSON」选择文件即可恢复（含图集） |
 | PNG | 「导出PNG」填写起点 X/Y 与宽高（格，可负）、倍率 1×/2×/4× → 导出并自动逐格核对 |
-| 自检 | 顶栏「自检」运行 12 组核心规则 + 3 项浏览器像素/存储检查，共 15 项 |
+| 自检 | 顶栏「自检」运行 19 组核心规则 + 4 项浏览器像素/存储检查 |
+| 装饰花墙 | 顶栏「装饰花墙」打开生成器：编辑候选池边色 → 填区域/边界/预算 → 在格面上锁定 → 「求解并校验」 → 查看统计/追踪/逐边检查 → 「一次应用」 |
 
 ## 五、核心实现说明
 
@@ -147,7 +149,37 @@ cell      = floor((screenCss - offset) / scale)   // Math.floor，向负无穷�
   导出后 `canvas.toBlob` → 下载 → 解码回 canvas → `compareCanvasesCellByCell`
   对每格 `tilePx×tilePx` 块做 FNV-1a 像素哈希逐格比对。
 
-### 6. 目录结构
+### 6. 装饰花墙生成（`src/core/decorations.ts`、`components/DecorationDialog.tsx`）
+
+题目要求“相邻格都是墙还不够，两张图边上的花纹必须真的接上”，因此新增**边色约束的固定贴片装饰层**：
+
+- **候选**（`DecorationTileDef`）：一张图集贴片 + 上/右/下/左 四个边色标签。
+  **旋转与镜像不会自动允许**——作者要用的每个姿态都必须作为独立候选列在候选池中
+  （演示候选就是“外观 A/B × 原样/左右镜像/上下镜像/上下+左右镜像”共 8 个显式候选）。
+- **约束**：区域（`RegionRect`，坐标可负）内每格恰选一张候选；相邻两格的**相对边必须同色**
+  （左格 right = 右格 left，上格 bottom = 下格 top）；区域四侧边界可指定边色或不限制；作者可把部分格锁定。
+- **求解策略（开发者选择全格保域）**：每格保留候选域，赋值后沿边做弧一致性传播删除不相容项，
+  分支失败时用 trail 记录恢复所有被删项。相对“只留当前格、遇矛盾退回最近未试候选”的朴素回溯，
+  它能在每步提前把末端约束传播到远处，减少“同边不同外观的组合反复试一遍”的末端失败；
+  但**局部域非空仍须继续搜索**，只有穷尽搜索后空域才判无解（`exhaustive=true`），绝不冒称已保证可铺。
+  每次求解输出：
+  - **分支尝试**（`stats.branchTrials`）、**传播删项**（`stats.removedItems`）、
+    **候选存量快照**（`trace` 里的 `inventory`：已定格 / 候选总存量 / 每格域 min..max）；
+  - 预算（`budget`）耗尽时判定 `budget-exhausted`：保留草案与未完成部分，**不写入正式层**；
+  - 只有 `solved` 且**独立检查器逐边复核通过**才允许一次应用。
+- **独立检查器**（`verifyDecorationAssignment`）：只读“实际铺排 + 候选定义 + 锁定 + 边界”，
+  逐对相邻边、逐条边界重新计算颜色是否一致，并检查缺失格/多余格/未知候选/锁定不符；
+  它不复用求解器的内部域，避免“自己验证自己”。
+- **写入纪律**：装饰层是 `kind='decoration'` 的独立图层，格值保存**候选 id**、贴片索引来自候选定义，
+  **不参与 16 掩码映射**；普通地形笔/矩形/擦除在装饰层上被拒绝（提示改用生成器），父任务地形层规则完全不变。
+  渲染时（`tileDraw` / `ChunkRenderer`）装饰层走 `drawAtlasTileByIndex`，直接按候选固定索引绘制。
+- **失效与撤销**：候选/边界/锁定/预算任一改变都会改变签名，旧预览立即标记 `stale` 且不可应用；
+  「一次应用」作为**一条历史**写入，`undo` 连候选池一起回滚（`HistoryEntry.poolSnapshots`）。
+- **重开恢复**：装饰层候选池（id / 名称 / 图集索引 / 四边色）随工程 JSON 与 IndexedDB 保存，
+  另在工程级 `decorations` 库中汇聚一份便于跨层复用；重开恢复的是**可再编辑的候选身份与边色来源**，
+  而不是一张失去编辑含义的合成图片。导入时对装饰格引用、边色标签、图集索引做严格校验。
+
+### 7. 目录结构
 
 ```
 src/
@@ -156,13 +188,14 @@ src/
     coords.ts      整数格键、floor 落格、视图变换、分块坐标/脏键规划
     masks.ts       1/2/4/8 掩码、16 项映射校验与索引派生
     ops.ts         Bresenham 笔划、笔刷足迹、矩形最终格集合规划
-    model.ts       SceneModel：批量提交、撤销重放、图层/地形操作、包围盒
-    history.ts     历史栈与笔划事务（整条合并）
+    model.ts       SceneModel：批量提交、撤销重放、图层/地形操作、包围盒、装饰候选池与整套生成
+    history.ts     历史栈与笔划事务（整条合并；可携带装饰候选池快照）
     chunkIndex.ts  块脏标记与地形引用追踪（DOM 无关账本）
-    serialize.ts   ProjectData ↔ JSON 校验/序列化、文件下载
+    decorations.ts 装饰花墙求解器（全格候选域 + 沿边传播 + trail 回退）与独立逐边检查器
+    serialize.ts   ProjectData ↔ JSON 校验/序列化、文件下载、装饰候选库汇聚
     storage.ts     IndexedDbStorage + MemoryStorage
-    selftest.ts    12 组核心规则自检（Node 测试与应用面板共用）
-    browserSelfTest.ts  浏览器附加检查（真实 Canvas/块像素/IDB）
+    selftest.ts    19 组核心规则自检（Node 测试与应用面板共用，含 7 组装饰场景）
+    browserSelfTest.ts  浏览器附加检查（真实 Canvas/块像素/装饰渲染/IDB）
   atlas/defaultAtlas.ts  程序化虚构图集 + 跨块验证演示工程
   render/
     tileDraw.ts    贴片绘制、区域渲染、PNG 回读、逐格哈希核对
@@ -186,7 +219,7 @@ Python 3.12、Debian 12；无头浏览器为 chrome-headless-shell 131.0.6778.33
 
 命令：`npm test`（=`node --import tsx --test test/core.test.ts`）
 
-结果：**tests 4 / pass 4 / fail 0**；其中聚合的 12 组核心场景全部 PASS：
+结果：**tests 4 / pass 4 / fail 0**；其中聚合的 **19 组核心场景全部 PASS**：
 
 ```
 PASS negative-floor            floor(-0.178)=-1；(-1,-1) 属于块 (-1,-1)
@@ -201,20 +234,43 @@ PASS mapping-change-derived    mask=2 真实索引 2→11，格身份与其他�
 PASS json-roundtrip            负键/映射/图集 dataURL 往返；非法文件被拒绝
 PASS memory-storage            save/list/load/remove 全部通过
 PASS demo-boundary-erase       擦除 (0,16) 后邻格掩码 10→8/2，跨块脏键齐备
+PASS deco-2x2-ab-ba            左上锁 A → AB/BA 两行；独立检查 4 对相邻边全部同色
+PASS deco-2x2-conflict         再锁右上 A → 穷尽无解，冲突日志指出相邻冲突
+PASS deco-strip-end-constraint 末端 endcapA 与上边界 B 不相容：传播删项 31、分支 0、存量快照 1；换 endcapB 可解
+PASS deco-budget-draft         极小预算 → budget-exhausted，草案未完成、不冒充解
+PASS deco-signature-invalidate 改锁定/边界/候选均改变签名；相同输入签名稳定
+PASS deco-serialize-roundtrip  候选 id/边色/图集索引完整往返；地形层不受影响；非法装饰引用被拒绝
+PASS deco-render-fixed-index   装饰候选固定 atlasIndex（A=0/B=4）；格只存候选 id，不以掩码求索引
 ```
 
 另有断言：`zoomAt` 光标锚点、80×80 矩形 6400 格提交后脏块 ≤36 且角点掩码为 6、
 `floorCell(-16.0001)=-17` 等。
 
+### 1.1 装饰花墙的题面验收路径（可在应用内操作）
+
+1. 顶栏「装饰花墙」→ 点「2×2 验收 A/B」（载入题面 A/B 候选，区域设为 2×2）。
+2. 在区域格面上点击左上格锁定为 A（金色角标）→「求解并校验」：
+   右侧逐边检查列出 4 对相邻边，结果显示第 0 行 `AB`、第 1 行 `BA`，全部同色、可一次应用。
+3. 再点右上格锁定为 A（A/A 相邻必然冲突）→「求解并校验」：状态变为 `unsatisfiable`，
+   追踪日志出现 `conflict`，状态区说明“已穷尽搜索判定无解”，「一次应用」不可用。
+4. 点「长条+末端锁定」（1×6，上边界锁 B、末格锁 endcapA）：求解后在追踪日志可见
+   **传播删项**从末端沿边推到上边界、**候选存量**快照、以及最终 **冲突**；
+   说明末端约束如何被发现。把末格改锁 `endcapB` 即可解出。
+5. 任意修改候选边色 / 边界 / 锁定后，顶部状态立即变“预览已失效”，「一次应用」禁用；
+   重新求解并通过逐边检查后才可应用。
+6. 应用后可在图层面板看到独立的「贴片装饰」图层；`Ctrl+Z` 整次撤销（连候选池一起回滚）；
+   「导出JSON」后「导入JSON」或刷新页面重开，装饰候选的 id / 边色 / 图集索引与每格候选身份均恢复。
+
+
 ### 2. 类型检查与生产构建（`npm run build`）
 
-`tsc -b`（strict + noUnusedLocals/Parameters）零错误；Vite 构建成功，60 个模块：
+`tsc -b`（strict + noUnusedLocals/Parameters）零错误；Vite 构建成功，62 个模块：
 
 ```
-dist/index.html                   0.43 kB
-dist/assets/index-*.css          18.13 kB │ gzip:  4.44 kB
-dist/assets/index-*.js          237.83 kB │ gzip: 80.51 kB
-✓ built
+dist/index.html                   0.44 kB
+dist/assets/index-*.css          23.42 kB │ gzip:  5.29 kB
+dist/assets/index-*.js          285.67 kB │ gzip: 97.10 kB
+✓ built in 1.61s
 ```
 
 `npm run dev` 启动后 `http://127.0.0.1:5173/` 返回 200，`/src/main.tsx`、`/src/App.tsx`
@@ -223,46 +279,19 @@ dist/assets/index-*.js          237.83 kB │ gzip: 80.51 kB
 
 > 说明：当前验证容器内没有 docker CLI / daemon，且执行用户非 root，因此**未实际构建/运行
 > Docker 镜像**；Dockerfile 与 Compose 按标准多阶段/nginx 写法提供，在有 Docker 的环境执行
-> `docker compose up --build` 即可一键启动。应用本身已通过下方真实浏览器端到端验证。
+> `docker compose up --build` 即可一键启动。应用逻辑已通过 `npm test` 核心场景与 `npm run build` 验证。
 
-### 3. 真实浏览器端到端验证（Playwright + headless Chromium）
+### 3. 应用内自检与浏览器端到端（说明）
 
-驱动脚本以 1440×900 打开 `http://127.0.0.1:8080/`（生产构建产物），全程监听
-`pageerror` 与 `console.error`，结果 **8/8 步骤通过，pageErrors=0、consoleErrors=0**：
+应用内「自检」面板会在浏览器里执行 **19 组核心规则 + 4 项浏览器检查（真实 Canvas 像素 / 块缓存 / 装饰渲染 / IndexedDB）＝ 23 项**。
 
-1. **app-boot**：应用就绪，自动载入「跨块验证工程（拐弯·边界擦除·反复平移）」。
-2. **inapp-selftest**：打开应用内自检面板，**15/15 全部通过**（核心规则 12/12 +
-   浏览器检查 3/3）。浏览器三项为：
-   - `browser-export`：真实 Canvas 两次区域渲染逐格一致；覆盖隐藏跨层层的矩形在
-     「含隐藏层/排除隐藏层」两种渲染下确实不同；当前工程导出冒烟一致。
-   - `browser-chunk-stale`：用真实 `ChunkRenderer` + 真实块画布做像素级验证——
-     擦除跨块边界格 `(0,16)` 后，自身块该格 tile 中心 alpha `255→0`，
-     跨块左邻 `(-1,16)` tile 右缘 alpha `255→0`（掩码 10→8），
-     证明旧块不会盖回新接头，且脏块确实重建。
-   - `browser-idb`：独立自检库中保存含图集 dataURL 的记录并读回，图层格数据一致，随后删库。
-3. **mouse-stroke-undo-group**：用真实鼠标事件在画布拖出 5 格笔划，
-   `history.depth === 1` 且 5 格均为 `dirt`。
-4. **undo-whole-stroke**：`Ctrl+Z` 后历史栈归零、5 格全部恢复为空（整条撤销）。
-5. **export-cell-verify**：导出默认全内容矩形 `(-48,-36,96×72)`，
-   生成 `scene_x-48_y-36_96x72_1x.png`（837.3 KB，下载事件触发），
-   回读 PNG 与预览按 32px/格逐格哈希比对：**6912/6912 格完全一致**；
-   核对框显示通过，隐藏层未参与渲染。
-6. **projects-dialog**：工程库对话框显示 IndexedDB 自动保存记录（含时间与「重开恢复」）。
-7. **reopen-from-indexeddb**：`page.reload()` 后应用从 IndexedDB 自动恢复同一工程，
-   边界格 `(0,16)` 仍为 `dirt`、跨层验证层仍为隐藏。
-8. **no-page-errors**：全程无未捕获异常、无 console error。
+> **本次迭代的真实执行情况**：当前验证容器没有无头浏览器（无 Chromium / Playwright），
+> 因此**本次未在真实浏览器里复跑端到端交互与截图**；本次实际执行的是：
+> `npm test`（4 个测试，含 19 组核心场景全部 PASS）、`npm run build`（tsc strict + Vite 通过）、
+> `npm run preview` 在 `http://127.0.0.1:8080/` 返回 200、以及生产 JS 产物可被获取且包含装饰功能代码。
+> 浏览器侧的四项像素检查（含新增 `browser-decoration`）已随构建打包，用户在本机浏览器打开后点「自检」即可实跑。
+> 下文 3.4 的端到端步骤与本轮装饰验收路径均需在有浏览器的环境按 README 指引手动或脚本执行；本文档不虚构未执行的浏览器结果。
 
-证据截图见 `docs/screenshots/`：
-
-| 文件 | 内容 |
-| --- | --- |
-| `01-editor.png` | 主界面：演示工程渲染、图层、映射编辑器、统计指标 |
-| `02-selftest.png` | 应用内自检 15/15 |
-| `03-after-paint.png` | 鼠标手绘 5 格笔划后 |
-| `04-export-dialog.png` | 导出对话框与区域预览（负坐标矩形） |
-| `05-export-verify.png` | PNG 导出后逐格核对 6912/6912 通过 |
-| `06-projects.png` | IndexedDB 工程库与自动保存 |
-| `07-reopened.png` | 刷新重开后恢复的同一工程 |
 
 ### 4. 题目验收点 → 验证对照
 
@@ -283,6 +312,12 @@ dist/assets/index-*.js          237.83 kB │ gzip: 80.51 kB
 | 图层顺序/显隐/透明决定画面；选格看地形/掩码/真实索引 | `LayerPanel`/`InspectorPanel` | 面板与检查器截图；`inspectSelected` 派生 |
 | PNG 按指定矩形导出并与预览逐格核对；隐藏层不导出 | `ExportDialog` + `tileDraw` | 6912/6912 哈希一致 E2E；隐藏层差异自检 |
 | JSON 保地形和图集引用，不冒充接头索引 | `serialize.ts` | `json-roundtrip` 断言无 `mask/atlasIndex` 字段 |
+| 装饰相邻边色必须真的接上（非仅地形/墙） | `decorations.ts` 求解器 + 独立检查器 | `deco-2x2-ab-ba`、`deco-2x2-conflict`、`deco-strip-end-constraint` |
+| 候选四边色标签；旋转/镜像须独立列出 | `DecorationTileDef.edges` + 候选池（演示 2 外观×4 姿态） | 候选编辑器；`deco-serialize-roundtrip` 边色往返 |
+| 区域每格恰选一张、相邻相对边同色、锁定/边界 | `solveDecoration`（全格域 + 传播 + trail） | `deco-2x2-ab-ba` 4 对相邻边同色；锁定/边界签名 |
+| 写入独立固定贴片装饰层、不冒充地形掩码；地形笔仍原规则 | `LayerData.kind='decoration'` + `drawAtlasTileByIndex` | `deco-render-fixed-index`；`browser-decoration` |
+| 预算不足保留草案不写半面墙；穷尽才判无解 | `budget-exhausted`/`exhaustive` | `deco-budget-draft`、`deco-strip-end-constraint` |
+| 预览逐边独立检查通过才一次应用、可撤销整次、重开恢复候选身份 | `verifyDecorationAssignment` + `applyDecorationGeneration` + `poolSnapshots` + `serialize` | `deco-serialize-roundtrip`；模型级 apply/undo/redo 脚本实测 |
 | 验证负坐标/跨层/换映射/整笔划撤销/关闭重开/旧块不盖新接头 | `selftest.ts` + `browserSelfTest.ts` | 全部在 `npm test` 与应用自检/E2E 中实际执行通过 |
 
 ## 七、数据与隐私

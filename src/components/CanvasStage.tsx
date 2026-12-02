@@ -96,10 +96,80 @@ export function CanvasStage() {
       ctx.stroke();
     };
 
+    const drawDecorationOverlay = (view: typeof store.view) => {
+      if (store.modal !== 'decoration') return;
+      const ws = store.decoration;
+      const draft = ws.draft;
+      // 1) 区域轮廓。
+      const rx = Math.min(ws.region.x, ws.region.x + ws.region.w);
+      const ry = Math.min(ws.region.y, ws.region.y + ws.region.h);
+      const a = cellScreenRect(rx, ry, view);
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = draft && draft.state === 'known' && draft.applicable ? 'rgba(76,195,138,0.95)' : 'rgba(245,166,35,0.95)';
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(a.left + 0.5, a.top + 0.5, ws.region.w * view.scale - 1, ws.region.h * view.scale - 1);
+      ctx.setLineDash([]);
+
+      if (draft && draft.state === 'known') {
+        const assignment = draft.solve.assignment ?? draft.solve.draft;
+        if (assignment) {
+          const byId = new Map(ws.candidates.map((c) => [c.id, c]));
+          for (const [key, cid] of Object.entries(assignment)) {
+            const [x, y] = key.split(',').map(Number);
+            const r = cellScreenRect(x, y, view);
+            const solved = draft.solve.status === 'solved';
+            // 已解出=绿；草案=橙。
+            ctx.fillStyle = solved ? 'rgba(76,195,138,0.18)' : 'rgba(245,166,35,0.20)';
+            ctx.fillRect(r.left + 1, r.top + 1, r.size - 2, r.size - 2);
+            const cand = byId.get(cid);
+            if (cand && r.size >= 18) {
+              ctx.fillStyle = 'rgba(10,12,18,0.78)';
+              const label = cand.id.length > 6 ? cand.id.slice(0, 6) : cand.id;
+              ctx.font = `${Math.min(11, r.size * 0.32)}px monospace`;
+              const w = ctx.measureText(label).width + 4;
+              ctx.fillRect(r.left + 2, r.top + 1, w, 12);
+              ctx.fillStyle = '#cfe0ff';
+              ctx.fillText(label, r.left + 4, r.top + 10);
+            }
+          }
+        }
+      }
+
+      // 2) 锁定格：金色实线角标。
+      for (const key of Object.keys(ws.locks)) {
+        const [x, y] = key.split(',').map(Number);
+        const r = cellScreenRect(x, y, view);
+        ctx.strokeStyle = 'rgba(245,166,35,0.95)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(r.left + 1, r.top + 1);
+        ctx.lineTo(r.left + r.size * 0.4, r.top + 1);
+        ctx.moveTo(r.left + 1, r.top + 1);
+        ctx.lineTo(r.left + 1, r.top + r.size * 0.4);
+        ctx.stroke();
+      }
+      // 3) 候选域非单值的格：浅蓝点，提示仍须搜索。
+      if (draft && draft.state === 'known') {
+        for (const d of draft.solve.domains) {
+          if (d.assigned !== null) continue;
+          const r = cellScreenRect(d.x, d.y, view);
+          ctx.fillStyle = 'rgba(91,140,255,0.85)';
+          ctx.beginPath();
+          ctx.arc(r.left + r.size * 0.82, r.top + r.size * 0.82, Math.max(2, r.size * 0.07), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    };
+
     const drawOverlays = () => {
       const view = store.view;
       const terrainColor = (id: string | null): string =>
         store.model?.data.terrains.find((t) => t.id === id)?.color ?? '#888';
+
+      // 装饰工作区预览（未应用前只画屏幕叠加，绝不写入正式层）。
+      drawDecorationOverlay(view);
 
       // 悬停 / 笔刷足迹。
       if (store.hover && !store.modal) {

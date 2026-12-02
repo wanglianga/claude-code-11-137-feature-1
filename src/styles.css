@@ -407,3 +407,86 @@ input, select { font-family: inherit; font-size: 12.5px; }
   .tool-btn .btn-label { display: none; }
   .tool-btn { padding: 7px; }
 }
+
+/* ---------- 装饰花墙生成 ---------- */
+.deco-layout { display: grid; grid-template-columns: 1.05fr 0.9fr 1.15fr; gap: 14px; align-items: start; }
+.deco-col { min-width: 0; }
+.deco-section-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 11px; font-weight: 700; letter-spacing: .6px; color: var(--text-faint);
+  text-transform: none; margin: 2px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--border-soft);
+}
+.deco-count { font-family: var(--mono); color: var(--text-dim); }
+.deco-cands { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+.deco-cand {
+  display: flex; gap: 8px; padding: 6px; border: 1px solid var(--border-soft);
+  border-radius: 7px; background: var(--bg-elev-2);
+}
+.deco-cand.used { border-color: rgba(76,195,138,.55); box-shadow: 0 0 0 1px rgba(76,195,138,.25) inset; }
+.deco-cand canvas { flex: none; border-radius: 4px; border: 1px solid rgba(255,255,255,.16); }
+.deco-cand-main { min-width: 0; flex: 1; }
+.deco-cand-name { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.deco-cand-id { font-family: var(--mono); font-size: 10px; color: var(--text-faint); }
+.deco-cand-edges { display: flex; gap: 4px; flex-wrap: wrap; margin: 3px 0; }
+.deco-cand-edit { display: flex; gap: 3px; flex-wrap: wrap; align-items: center; }
+.num-input.tiny { width: 52px; padding: 3px 5px; font-size: 11px; }
+.text-input.tiny { padding: 3px 6px; font-size: 11px; min-width: 0; }
+.edge-input {
+  width: 34px; padding: 3px 4px; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 4px; color: var(--text); outline: none; font-family: var(--mono); font-size: 11px; text-align: center;
+}
+.edge-input:focus { border-color: var(--accent); }
+.edge-badge { display: inline-flex; align-items: center; gap: 2px; font-size: 9.5px; color: var(--text-faint); }
+.edge-side { font-family: var(--mono); }
+.edge-chip {
+  display: inline-block; min-width: 14px; text-align: center; padding: 0 3px; border-radius: 3px;
+  color: #0e1118; font-family: var(--mono); font-size: 10px; font-weight: 700; line-height: 14px;
+}
+.deco-add { margin-top: 8px; }
+.deco-add-row { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.deco-registry { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 4px; }
+.btn.tiny { padding: 4px 8px; font-size: 11px; }
+.deco-presets { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 8px; }
+
+.deco-boundary { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+.deco-boundary-row { display: flex; align-items: center; gap: 6px; }
+.deco-boundary-side { font-size: 11.5px; color: var(--text-dim); width: 56px; }
+.deco-grid { display: grid; gap: 3px; margin-top: 4px; }
+.deco-cell {
+  width: 30px; height: 30px; border-radius: 4px; border: 1px solid var(--border);
+  background: var(--bg-elev-2); cursor: pointer; padding: 0; display: flex; align-items: center; justify-content: center;
+}
+.deco-cell:hover { border-color: #4a5572; }
+.deco-cell.locked { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber) inset; }
+.deco-cell.multi { background: rgba(91,140,255,.12); }
+.deco-cell-label { font-family: var(--mono); font-size: 9.5px; color: #dfe7ff; border-bottom: 2px solid transparent; }
+.deco-cell-label.dim { color: var(--text-faint); }
+.deco-status { margin-top: 10px; border: 1px solid var(--border); border-left-width: 3px; border-radius: 7px; padding: 8px 10px; background: rgba(0,0,0,.2); }
+.deco-status-title { font-weight: 700; font-size: 12px; }
+.deco-status-msg { font-size: 11.5px; color: var(--text-dim); margin-top: 3px; line-height: 1.55; }
+.deco-status-warn { font-size: 11px; color: var(--warn); margin-top: 4px; }
+.deco-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.deco-stat { background: var(--bg-elev-2); border: 1px solid var(--border-soft); border-radius: 5px; padding: 4px 6px; }
+.deco-stat-label { font-size: 9.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.deco-stat-value { font-family: var(--mono); font-size: 13px; font-weight: 700; color: #dfe7ff; }
+.deco-trace {
+  max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px;
+  background: rgba(0,0,0,.22); border: 1px solid var(--border-soft); border-radius: 6px; padding: 5px;
+}
+.trace-row { display: flex; gap: 6px; align-items: baseline; font-size: 10.5px; color: var(--text-dim); line-height: 1.45; flex-wrap: wrap; }
+.trace-kind { flex: none; font-size: 9.5px; padding: 0 4px; border-radius: 3px; background: var(--bg-elev-2); color: var(--text-faint); }
+.trace-row.branch .trace-kind { color: #bcd0ff; background: var(--accent-soft); }
+.trace-row.propagate .trace-kind { color: #f0c36d; background: rgba(240,195,109,.12); }
+.trace-row.conflict .trace-kind { color: #ff9a9a; background: rgba(239,106,106,.14); }
+.trace-row .mono { font-family: var(--mono); color: var(--text-faint); }
+.deco-verify { font-size: 12px; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border); }
+.deco-verify.ok { border-color: rgba(76,195,138,.5); background: rgba(76,195,138,.08); color: var(--ok); }
+.deco-verify.bad { border-color: rgba(239,106,106,.5); background: rgba(239,106,106,.08); color: var(--error); }
+.deco-pairs { max-height: 170px; overflow-y: auto; margin-top: 6px; display: flex; flex-direction: column; gap: 2px; }
+.deco-pair { display: flex; gap: 5px; align-items: center; font-size: 10.5px; color: var(--text-dim); }
+.deco-pair.bad { color: #ff9a9a; }
+.deco-pair .mono { font-family: var(--mono); }
+.pair-via { font-size: 9.5px; color: var(--text-faint); }
+.pair-ok { color: var(--ok); font-weight: 700; }
+.pair-bad { color: var(--error); font-weight: 700; }
+

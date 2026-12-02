@@ -20,7 +20,8 @@ import {
 import { ChunkIndex } from '../core/chunkIndex';
 import { computeMask } from '../core/masks';
 import { cellKey } from '../core/coords';
-import { drawAtlasTile, type AtlasSource } from './tileDraw';
+import { layerKind } from '../core/model';
+import { drawAtlasTile, drawAtlasTileByIndex, type AtlasSource } from './tileDraw';
 
 interface ChunkCanvasEntry {
   canvas: HTMLCanvasElement;
@@ -123,6 +124,10 @@ export class ChunkRenderer {
       return;
     }
     const terrainById = new Map(project.terrains.map((t) => [t.id, t]));
+    const decorationById =
+      layerKind(layer) === 'decoration'
+        ? new Map((layer.decorations ?? []).map((d) => [d.id, d]))
+        : null;
     const tilePx = atlas.info.tileSize;
     const x0 = cx * CHUNK_SIZE;
     const y0 = cy * CHUNK_SIZE;
@@ -134,6 +139,14 @@ export class ChunkRenderer {
         const y = y0 + ly;
         const tid = layer.cells[cellKey(x, y)];
         if (!tid) continue;
+        if (decorationById) {
+          // 固定贴片装饰层：不参与地形掩码，直接按候选定义里的图集索引绘制。
+          const cand = decorationById.get(tid);
+          if (!cand) continue;
+          refs.add(tid);
+          drawAtlasTileByIndex(ctx, atlas, cand.atlasIndex, lx * tilePx, ly * tilePx, tilePx, this.stats);
+          continue;
+        }
         const terrain = terrainById.get(tid);
         if (!terrain) continue;
         refs.add(tid);
@@ -234,6 +247,23 @@ export class ChunkRenderer {
       if (!layer.visible) continue;
       ctx.save();
       ctx.globalAlpha = layer.opacity;
+      if (layerKind(layer) === 'decoration') {
+        const byId = new Map((layer.decorations ?? []).map((d) => [d.id, d]));
+        for (let y = range.minY; y <= range.maxY; y++) {
+          for (let x = range.minX; x <= range.maxX; x++) {
+            const cid = layer.cells[cellKey(x, y)];
+            if (!cid) continue;
+            const cand = byId.get(cid);
+            if (!cand) continue;
+            this.stats.frameVisibleCells += 1;
+            const dx = x * view.scale + view.offsetX;
+            const dy = y * view.scale + view.offsetY;
+            drawAtlasTileByIndex(ctx, atlas, cand.atlasIndex, dx, dy, size, this.stats);
+          }
+        }
+        ctx.restore();
+        continue;
+      }
       for (let y = range.minY; y <= range.maxY; y++) {
         for (let x = range.minX; x <= range.maxX; x++) {
           const tid = layer.cells[cellKey(x, y)];

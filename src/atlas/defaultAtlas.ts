@@ -4,8 +4,9 @@
 // 绘制出的变体严格按掩码连接方向伸臂：相邻同类格拼合后，转弯/接头自然连续；
 // 掩码缺少的方向不画到边，擦除邻格后重算掩码就会换成“封头/拐角”贴片。
 
-import type { AtlasInfo, TerrainDef } from '../core/types';
+import type { AtlasInfo, DecorationTileDef, TerrainDef } from '../core/types';
 import { bresenhamLine } from '../core/ops';
+import { uid, nowIso } from '../core/model';
 
 export const ATLAS_TILE = 32;
 export const ATLAS_COLS = 16;
@@ -332,7 +333,6 @@ export function defaultTerrainIds(): string[] {
 // ---- 演示工程：跨块拐弯 + 边界擦除点 + 跨层同类验证层 ----
 
 import type { ProjectData } from '../core/types';
-import { uid, nowIso } from '../core/model';
 
 function paintSegment(cells: Record<string, string>, terrain: string, x0: number, y0: number, x1: number, y1: number): void {
   for (const p of bresenhamLine(x0, y0, x1, y1)) {
@@ -418,4 +418,84 @@ export function demoViewBounds(): { minX: number; minY: number; maxX: number; ma
   return { minX: -48, minY: -36, maxX: 47, maxY: 35 };
 }
 
-export { uid };
+// ---- 装饰花墙预设（固定贴片 + 四边色标签；旋转/镜像不自动允许，姿态需独立成候选） ----
+
+/**
+ * 8 个演示候选：两张“同边不同外观”的基础图（外观 A / B），
+ * 各自提供“原样、左右镜像、上下镜像、上下+左右镜像”四个独立姿态。
+ * 注意：这些姿态都是显式列出的候选，而不是在求解时偷偷套用旋转/镜像。
+ */
+function buildDemoCandidates(): DecorationTileDef[] {
+  const defs: Array<{ id: string; name: string; atlasIndex: number; t: string; r: string; b: string; l: string }> = [
+    // 外观 A：本应竖接（U=D，L=R）
+    { id: 'deco-a', name: '外观A·原样', atlasIndex: 0, t: 'A', r: 'x', b: 'A', l: 'x' },
+    { id: 'deco-a-mirror-h', name: '外观A·左右镜像', atlasIndex: 1, t: 'A', r: 'x', b: 'A', l: 'x' },
+    { id: 'deco-a-mirror-v', name: '外观A·上下镜像', atlasIndex: 2, t: 'A', r: 'x', b: 'A', l: 'x' },
+    { id: 'deco-a-mirror-hv', name: '外观A·上下+左右镜像', atlasIndex: 3, t: 'A', r: 'x', b: 'A', l: 'x' },
+    // 外观 B：本应横接（U≠D，L=R）
+    { id: 'deco-b', name: '外观B·原样', atlasIndex: 4, t: 'y', r: 'B', b: 'y', l: 'B' },
+    { id: 'deco-b-mirror-h', name: '外观B·左右镜像', atlasIndex: 5, t: 'y', r: 'B', b: 'y', l: 'B' },
+    { id: 'deco-b-mirror-v', name: '外观B·上下镜像', atlasIndex: 6, t: 'y', r: 'B', b: 'y', l: 'B' },
+    { id: 'deco-b-mirror-hv', name: '外观B·上下+左右镜像', atlasIndex: 7, t: 'y', r: 'B', b: 'y', l: 'B' },
+  ];
+  return defs.map((d) => ({
+    id: d.id,
+    name: d.name,
+    atlasIndex: d.atlasIndex,
+    edges: { top: d.t, right: d.r, bottom: d.b, left: d.l },
+  }));
+}
+
+/**
+ * 题面 2×2 验收图的候选：
+ *  - A 边色依次为 上0 / 右1 / 下1 / 左0；
+ *  - B 边色依次为 上1 / 右0 / 下0 / 左1。
+ * 左上锁 A 时，第二行只能是 BA；再锁右上 A 则必然相邻冲突。
+ */
+export function buildTwoByTwoCandidates(): DecorationTileDef[] {
+  return [
+    { id: 'A', name: 'A（上0 右1 下1 左0）', atlasIndex: 0, edges: { top: '0', right: '1', bottom: '1', left: '0' } },
+    { id: 'B', name: 'B（上1 右0 下0 左1）', atlasIndex: 4, edges: { top: '1', right: '0', bottom: '0', left: '1' } },
+  ];
+}
+
+/**
+ * 题面“长条 + 末端锁定”演示候选（竖向 1×6）：
+ *  - 边色 A 提供 3 个外观变体（a1/a2/a3，同边不同外观）；
+ *  - 边色 B 提供 3 个外观变体（b1/b2/b3）；
+ *  - 末端封顶 endcapA / endcapB 各 1 个，上边分别是 A / B。
+ * 每条贴片都只“上下相接”（上=下=自身边色，左右=墙边 L），所以长条可竖着拼满；
+ * 关键在末端：把最后一格锁成 endcapA（上=A）并把区域“上边界”锁为 B 时，
+ * 传播会从末端一路推到顶端，发现 endcapA 的上边 A 与上边界 B 不相容而失败——
+ * 这正是“只在墙末端才发现不相容”的约束。换成 endcapB 即可解。
+ */
+export function buildStripCandidates(): DecorationTileDef[] {
+  const vertical = (id: string, atlasIndex: number, color: string): DecorationTileDef => ({
+    id,
+    name: `${id}（${color}/${color} 竖接，左右 L）`,
+    atlasIndex,
+    edges: { top: color, right: 'L', bottom: color, left: 'L' },
+  });
+  return [
+    vertical('a1', 0, 'A'),
+    vertical('a2', 1, 'A'),
+    vertical('a3', 2, 'A'),
+    vertical('b1', 4, 'B'),
+    vertical('b2', 5, 'B'),
+    vertical('b3', 6, 'B'),
+    vertical('endcapA', 8, 'A'),
+    vertical('endcapB', 9, 'B'),
+  ];
+}
+
+/** 长条演示区域（竖向 1 列 × 6 行）。 */
+export function buildStripRegion(): { x: number; y: number; w: number; h: number } {
+  return { x: 0, y: 0, w: 1, h: 6 };
+}
+
+/** 新工程默认带的演示候选（两张外观 × 四姿态）。 */
+export function defaultDecorationCandidates(): DecorationTileDef[] {
+  return buildDemoCandidates();
+}
+
+export { uid, nowIso };

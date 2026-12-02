@@ -8,9 +8,13 @@ import { createDefaultAtlas, createDemoProject } from '../atlas/defaultAtlas';
 import { SceneModel } from './model';
 import { ChunkRenderer } from '../render/ChunkRenderer';
 import { createEmptyStats } from './types';
+import type { ProjectData } from './types';
 import { affectedChunkKeys } from './coords';
 import { renderRegion, compareCanvasesCellByCell } from '../render/tileDraw';
 import { IndexedDbStorage } from './storage';
+import { createDecorationLayer } from './model';
+import { solveDecoration, verifyDecorationAssignment } from './decorations';
+import { buildTwoByTwoCandidates } from '../atlas/defaultAtlas';
 
 function result(id: string, name: string, ok: boolean, detail: string): SelfTestResult {
   return { id, name, ok, detail };
@@ -172,6 +176,82 @@ export function bindBrowserSelfTestStore(store: EditorStore): void {
   editorStoreRef = store;
 }
 
+/**
+ * 装饰层像素级验证：用真实 Canvas 渲染一个 2×2 装饰块，确认
+ *  - 装饰层按“候选固定图集索引”绘制，与地形掩码无关；
+ *  - 两格分别取不同候选时，渲染出的格子像素不同（说明不是同一张合成图/同一索引）；
+ *  - 应用到真实 ChunkRenderer 后，清空装饰格再标记脏块，重建后该格像素变透明（旧块不残留）。
+ */
+async function checkDecorationRender(): Promise<SelfTestResult> {
+  try {
+    const bundle = createDefaultAtlas();
+    const atlas = { image: bundle.canvas as CanvasImageSource, info: bundle.info };
+    // 一个空白工程，只放装饰层。
+    const base = createDemoProject(bundle);
+    const data: ProjectData = {
+      ...base,
+      id: 'deco-selftest',
+      name: '装饰自检',
+      layers: [],
+      decorations: [],
+    };
+    const cands = buildTwoByTwoCandidates(); // A=atlas0, B=atlas4
+    const region = { x: 0, y: 0, w: 2, h: 2 };
+    const boundary = { top: null, right: null, bottom: null, left: null };
+    const locks = { '0,0': 'A' };
+    const solve = solveDecoration({ region, boundary, locks, candidates: cands });
+    if (solve.status !== 'solved' || !solve.assignment) throw new Error('装饰求解失败');
+    const verify = verifyDecorationAssignment({ region, boundary, locks, candidates: cands }, solve.assignment);
+    if (!verify.ok) throw new Error('装饰逐边检查未通过');
+
+    const deco = createDecorationLayer('自检花墙', cands, { ...solve.assignment });
+    data.layers.push(deco);
+    const rect = { x: 0, y: 0, w: 2, h: 2 };
+    const c = document.createElement('canvas');
+    const rr = renderRegion(c, data, atlas, rect, 1, true);
+    // 左上 A 与右上 B 必须渲染为不同像素块。
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const tilePx = rr.tilePx;
+    const px = (cx: number, cy: number) => ctx.getImageData(cx * tilePx + tilePx / 2, cy * tilePx + tilePx / 2, 1, 1).data;
+    const a = px(0, 0);
+    const b = px(1, 0);
+    if (a[3] === 0 || b[3] === 0) throw new Error('装饰格应有不透明像素');
+    if (a[0] === b[0] && a[1] === b[1] && a[2] === b[2]) {
+      throw new Error('候选 A/B 应渲染为不同贴片（固定索引不同）');
+    }
+
+    // 真实分块渲染 + 擦除后旧块不残留。
+    const stats = createEmptyStats('chunks');
+    const renderer = new ChunkRenderer(stats);
+    const host = document.createElement('canvas');
+    host.width = 256;
+    host.height = 256;
+    const hctx = host.getContext('2d')!;
+    const view = { scale: 32, offsetX: 0, offsetY: 0 };
+    renderer.renderFrame(hctx, 256, 256, data, atlas, view, 'chunks');
+    const key = `${deco.id}@0,0`;
+    const chunk = renderer.getChunkCanvas(key);
+    if (!chunk) throw new Error('装饰层块未建立');
+    const before = chunk.getContext('2d')!.getImageData(16, 16, 1, 1).data;
+    if (before[3] === 0) throw new Error('装饰块 (0,0) 中心应不透明');
+    // 清空该格并标脏，重渲染后应透明。
+    new SceneModel(data).commitBatch(deco.id, new Map([['0,0', null]]));
+    renderer.markDirty(affectedChunkKeys(deco.id, [{ x: 0, y: 0 }]));
+    renderer.renderFrame(hctx, 256, 256, data, atlas, view, 'chunks');
+    const after = renderer.getChunkCanvas(key)!.getContext('2d')!.getImageData(16, 16, 1, 1).data;
+    if (after[3] !== 0) throw new Error(`清空后旧装饰像素仍残留 alpha=${after[3]}`);
+
+    return result(
+      'browser-decoration',
+      '装饰层固定贴片索引渲染 + 擦除后旧块不残留（像素级）',
+      true,
+      `候选 A/B 渲染不同；2×2 求解 ${verify.pairs.length} 对相邻边通过；清空格 alpha 255→0`,
+    );
+  } catch (e) {
+    return result('browser-decoration', '装饰层固定贴片索引渲染 + 擦除后旧块不残留（像素级）', false, (e as Error).message);
+  }
+}
+
 export async function runBrowserSelfChecks(): Promise<SelfTestResult[]> {
-  return [await checkExportAndHidden(), await checkChunkStale(), await checkIdb()];
+  return [await checkExportAndHidden(), await checkChunkStale(), await checkDecorationRender(), await checkIdb()];
 }

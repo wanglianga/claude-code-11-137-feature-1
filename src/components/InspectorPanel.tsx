@@ -29,7 +29,7 @@ export function InspectorPanel() {
             可查看该格所在图层、地形身份、四邻掩码与<strong>真实图集索引</strong>。
             <br /><br />
             提示：掩码只统计<strong>同一图层</strong>内<strong>相同地形身份</strong>的四邻；
-            空格与异质地形不连，跨图层不算邻居。
+            空格与异质地形不连，跨图层不算邻居。固定贴片装饰层则显示候选与四条边色。
           </div>
         ) : info.terrainId === null ? (
           <div className="inspect-empty">
@@ -37,8 +37,40 @@ export function InspectorPanel() {
             <br />
             图层「{layer.name}」在该格为空。
             <br />
-            点击有地形的格可查看接头映射。
+            点击有地形/装饰的格可查看详情。
           </div>
+        ) : info.kind === 'decoration' ? (
+          <>
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 10 }}>
+              {info.atlasIndex !== null && <TileThumb index={info.atlasIndex} size={56} className="inspect-tile" />}
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 13.5 }}>{info.terrainName ?? info.terrainId}</div>
+                <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--text-faint)' }}>
+                  候选 id: {info.terrainId}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 3 }}>
+                  图层：{layer.name}（固定贴片装饰层）
+                </div>
+                <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--text-dim)' }}>
+                  坐标：({info.ref.x}, {info.ref.y}) · 图集 #{info.atlasIndex}
+                </div>
+              </div>
+            </div>
+            {info.decorationEdges && (
+              <div className="inspect-grid">
+                <span className="k">上边色</span><span className="v">{info.decorationEdges.top}</span>
+                <span className="k">右边色</span><span className="v">{info.decorationEdges.right}</span>
+                <span className="k">下边色</span><span className="v">{info.decorationEdges.bottom}</span>
+                <span className="k">左边色</span><span className="v">{info.decorationEdges.left}</span>
+                <span className="k">贴片来源</span>
+                <span className="v" style={{ color: 'var(--ok)' }}>候选定义固定索引（非掩码）</span>
+              </div>
+            )}
+            <p className="atlas-hint" style={{ marginTop: 8 }}>
+              装饰层的贴片索引直接来自候选定义，不参与 16 掩码映射；相邻正确性由生成器的边色约束保证。
+              地形层的接头规则不受影响。
+            </p>
+          </>
         ) : (
           <>
             <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 10 }}>
